@@ -469,6 +469,96 @@ func TestGetNoCache(t *testing.T) {
 	require.NoError(t, d.Close())
 }
 
+func TestGetLazy(t *testing.T) {
+	defer leaktest.AfterTest(t)()
+
+	// blobReads counts the reads of blob files. With no block cache, every
+	// fetch of a separated value reads the file.
+	var blobReads atomic.Int64
+	fs := errorfs.Wrap(vfs.NewMem(), errorfs.InjectorFunc(func(op errorfs.Op) error {
+		if (op.Kind == errorfs.OpFileRead || op.Kind == errorfs.OpFileReadAt) && filepath.Ext(op.Path) == ".blob" {
+			blobReads.Add(1)
+		}
+		return nil
+	}))
+	cache := NewCache(0)
+	defer cache.Unref()
+	opts := &Options{
+		Cache:              cache,
+		FS:                 fs,
+		FormatMajorVersion: internalFormatNewest,
+	}
+	opts.Experimental.ValueSeparationPolicy = func() ValueSeparationPolicy {
+		return ValueSeparationPolicy{
+			Enabled:                true,
+			MinimumSize:            10,
+			MinimumMVCCGarbageSize: 10,
+			MaxBlobReferenceDepth:  3,
+		}
+	}
+	d, err := Open("", opts)
+	require.NoError(t, err)
+
+	small := []byte("small")
+	large := bytes.Repeat([]byte("large"), 10)
+	require.NoError(t, d.Set([]byte("a"), small, nil))
+	require.NoError(t, d.Set([]byte("b"), large, nil))
+	require.NoError(t, d.Set([]byte("m"), large, nil))
+
+	// check looks the key up, and fetches the value only if fetch is set. It
+	// returns how many blob file reads the lookup did, and how many the fetch did.
+	check := func(key, want []byte, separated, fetch bool) (lookupReads, fetchReads int64) {
+		t.Helper()
+		before := blobReads.Load()
+		lv, closer, err := d.GetLazy(key)
+		require.NoError(t, err)
+		lookupReads = blobReads.Load() - before
+		require.Equal(t, separated, lv.Fetcher != nil)
+		require.Equal(t, len(want), lv.Len())
+		if fetch {
+			before = blobReads.Load()
+			val, _, err := lv.Value(nil)
+			require.NoError(t, err)
+			require.Equal(t, want, val)
+			fetchReads = blobReads.Load() - before
+		}
+		require.NoError(t, closer.Close())
+		return lookupReads, fetchReads
+	}
+
+	// A memtable holds every value in place.
+	for _, fetch := range []bool{false, true} {
+		check([]byte("a"), small, false, fetch)
+		check([]byte("b"), large, false, fetch)
+	}
+
+	// A flush separates the large values into a blob file. Their lookup reads
+	// no blob, whether the value is fetched afterwards or not.
+	require.NoError(t, d.Flush())
+	for _, fetch := range []bool{false, true} {
+		lookupReads, _ := check([]byte("a"), small, false, fetch)
+		require.Zero(t, lookupReads)
+		lookupReads, fetchReads := check([]byte("b"), large, true, fetch)
+		require.Zero(t, lookupReads)
+		require.Equal(t, fetch, fetchReads > 0, "fetch %t", fetch)
+	}
+
+	// A merge operand is combined with the separated value it follows, which
+	// reads the blob during the lookup. The merged value is in place.
+	require.NoError(t, d.Merge([]byte("m"), small, nil))
+	lookupReads, _ := check([]byte("m"), append(slices.Clip(large), small...), false, true)
+	require.Positive(t, lookupReads)
+
+	_, _, err = d.GetLazy([]byte("c"))
+	require.ErrorIs(t, err, ErrNotFound)
+	require.NoError(t, d.Delete([]byte("a"), nil))
+	_, _, err = d.GetLazy([]byte("a"))
+	require.ErrorIs(t, err, ErrNotFound)
+
+	require.NoError(t, d.Close())
+	require.Panics(t, func() { _, _, _ = d.GetLazy([]byte("b")) }, "closed DB")
+}
+
 func TestGetMerge(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 	d, err := Open("", testingRandomized(t, &Options{

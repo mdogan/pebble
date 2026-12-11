@@ -38,8 +38,8 @@ type getIterAlloc struct {
 
 // Close closes the contained iterator and recycles the alloc.
 //
-// During a successful call to DB.Get, *getIterAlloc is returned to the caller
-// as the io.Closer.
+// During a successful call to DB.Get or DB.GetLazy, *getIterAlloc is returned
+// to the caller as the io.Closer.
 func (g *getIterAlloc) Close() error {
 	err := g.dbi.Close()
 	keyBuf := g.keyBuf
@@ -58,7 +58,45 @@ var getIterAllocPool = sync.Pool{
 	},
 }
 
+// GetLazy is Get, but it returns the value as a LazyValue: a value that is
+// stored apart from its key, in a blob file or in a value block of the
+// sstable, is not read until the caller asks for it with LazyValue.Value. A
+// caller that only needs to know whether the key exists, or the length of its
+// value, saves that read.
+//
+// The exception is a key with merge operands: GetLazy combines them as Get
+// does, and reads every value it combines, from blob files too. The
+// LazyValue then holds the merged value in place.
+//
+// It is safe to modify the contents of the argument after GetLazy returns.
+// The returned LazyValue, and any clone of it, can be fetched only until the
+// returned Closer is closed. A slice that LazyValue.Value returns and does not
+// report as caller-owned must not be modified, and is valid only until then
+// too. On success, the caller MUST call closer.Close() or a memory leak will
+// occur.
+func (d *DB) GetLazy(key []byte) (LazyValue, io.Closer, error) {
+	buf, err := d.getAt(key, nil /* batch */, nil /* snapshot */)
+	if err != nil {
+		return LazyValue{}, nil, err
+	}
+	return buf.dbi.LazyValue(), buf, nil
+}
+
 func (d *DB) getInternal(key []byte, b *Batch, s *Snapshot) ([]byte, io.Closer, error) {
+	buf, err := d.getAt(key, b, s)
+	if err != nil {
+		return nil, nil, err
+	}
+	val, err := buf.dbi.ValueAndErr()
+	if err != nil {
+		return nil, nil, errors.CombineErrors(err, buf.Close())
+	}
+	return val, buf, nil
+}
+
+// getAt returns an iterator positioned at the key. If the key does not
+// exist, it closes the iterator and returns ErrNotFound.
+func (d *DB) getAt(key []byte, b *Batch, s *Snapshot) (*getIterAlloc, error) {
 	if err := d.closed.Load(); err != nil {
 		panic(err)
 	}
@@ -142,15 +180,11 @@ func (d *DB) getInternal(key []byte, b *Batch, s *Snapshot) ([]byte, io.Closer, 
 	if !i.First() {
 		err := buf.Close()
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		return nil, nil, ErrNotFound
+		return nil, ErrNotFound
 	}
-	val, err := i.ValueAndErr()
-	if err != nil {
-		return nil, nil, errors.CombineErrors(err, buf.Close())
-	}
-	return val, buf, nil
+	return buf, nil
 }
 
 // getIter is an internal iterator used to perform gets. It iterates through
